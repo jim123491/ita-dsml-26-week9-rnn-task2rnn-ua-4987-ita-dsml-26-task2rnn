@@ -115,7 +115,26 @@ def make_windows(series: np.ndarray, window: int, horizon: int = 1) -> Tuple[np.
     -----
     The number of samples is N = T - window - horizon + 1.
     """
-    raise NotImplementedError
+    series = np.asarray(series, dtype=np.float32)
+    if series.ndim != 1:
+        raise ValueError(f"series must be 1D, got shape {series.shape}")
+    if not np.isfinite(series).all():
+        raise ValueError("series must contain only finite values")
+    if not isinstance(horizon, (int, np.integer)) or horizon < 1:
+        raise ValueError(f"horizon must be an int >= 1, got {horizon!r}")
+    if not isinstance(window, (int, np.integer)) or not 1 <= window < len(series):
+        raise ValueError(f"window must be an int in [1, {len(series) - 1}], got {window!r}")
+
+    n = len(series) - window - horizon + 1
+    if n < 1:
+        raise ValueError(
+            f"Series of length {len(series)} is too short for window={window} and horizon={horizon}"
+        )
+    # Row i: inputs series[i : i+window], targets series[i+window : i+window+horizon]
+    starts = np.arange(n)[:, None]
+    X = series[starts + np.arange(window)][..., np.newaxis]   # (N, window, 1)
+    y = series[starts + window + np.arange(horizon)]          # (N, horizon)
+    return X, y
 
 
 def time_split(
@@ -146,7 +165,31 @@ def time_split(
     ValueError
         If fractions are invalid or produce empty splits.
     """
-    raise NotImplementedError
+    if len(X) != len(y):
+        raise ValueError(f"X and y must have the same length, got {len(X)} and {len(y)}")
+    if not (0 < train_frac < 1 and 0 < val_frac < 1 and train_frac + val_frac < 1):
+        raise ValueError(
+            "Need 0 < train_frac, 0 < val_frac and train_frac + val_frac < 1, "
+            f"got train_frac={train_frac}, val_frac={val_frac}"
+        )
+
+    n = len(X)
+    # Small epsilon guards against float error, e.g. 25 * 0.6 = 14.999...
+    n_train = int(n * train_frac + 1e-9)
+    n_val = int(n * val_frac + 1e-9)
+    n_test = n - n_train - n_val
+    if min(n_train, n_val, n_test) <= 0:
+        raise ValueError(
+            f"Empty split: train={n_train}, val={n_val}, test={n_test} (from {n} samples)"
+        )
+
+    # Contiguous slices keep chronological order: train < val < test
+    train_end, val_end = n_train, n_train + n_val
+    return (
+        (X[:train_end], y[:train_end]),
+        (X[train_end:val_end], y[train_end:val_end]),
+        (X[val_end:], y[val_end:]),
+    )
 
 
 # ----------------------------
@@ -190,7 +233,19 @@ def build_model(
     - For output_dim>1, use a Dense(output_dim) output layer (vector prediction).
     - Keep loss as MSE, metric MAE.
     """
-    raise NotImplementedError
+    model = tf.keras.Sequential([
+        tf.keras.layers.Input(shape=(window, 1)),
+        tf.keras.layers.LSTM(n_units),
+        tf.keras.layers.Dropout(dropout),
+        tf.keras.layers.Dense(dense_units, activation="relu"),
+        tf.keras.layers.Dense(output_dim),  # vector output: one value per future step
+    ])
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
+        loss="mse",
+        metrics=["mae"],
+    )
+    return model
 
 
 def train_model(
@@ -243,7 +298,25 @@ def train_model(
     - Use EarlyStopping (recommended) to reduce overfitting.
     - Do not shuffle time.
     """
-    raise NotImplementedError
+    tf.keras.utils.set_random_seed(seed)
+
+    X, y = make_windows(series, window, horizon)
+    (X_train, y_train), (X_val, y_val), (X_test, y_test) = time_split(X, y, train_frac, val_frac)
+
+    model = build_model(window, output_dim=horizon)
+    early_stopping = tf.keras.callbacks.EarlyStopping(
+        monitor="val_loss", patience=5, restore_best_weights=True
+    )
+    model.fit(
+        X_train, y_train,
+        validation_data=(X_val, y_val),
+        epochs=epochs,
+        batch_size=batch_size,
+        shuffle=False,  # keep batches in time order
+        callbacks=[early_stopping],
+        verbose=verbose,
+    )
+    return model, X_test, y_test
 
 
 # ----------------------------
@@ -278,7 +351,13 @@ def recursive_rollout_one_step(
     2) append it to the window
     3) shift window by 1
     """
-    raise NotImplementedError
+    window = np.asarray(init_window, dtype=np.float32).reshape(-1).copy()
+    preds = np.empty(horizon, dtype=np.float32)
+    for i in range(horizon):
+        next_value = model.predict(window.reshape(1, -1, 1), verbose=0)[0, 0]
+        preds[i] = next_value
+        window = np.append(window[1:], next_value)  # shift by 1, feed prediction back
+    return preds
 
 
 def recursive_rollout_k_step_stride_k(
@@ -314,7 +393,16 @@ def recursive_rollout_k_step_stride_k(
 
     This reduces recursion depth (H/K calls).
     """
-    raise NotImplementedError
+    if horizon % k != 0:
+        raise ValueError(f"horizon ({horizon}) must be divisible by k ({k})")
+    window = np.asarray(init_window, dtype=np.float32).reshape(-1).copy()
+    w = len(window)
+    preds = []
+    for _ in range(horizon // k):
+        block = np.asarray(model.predict(window.reshape(1, -1, 1), verbose=0)).reshape(-1)[:k]
+        preds.append(block)
+        window = np.concatenate([window, block])[-w:]  # shift by K, feed whole block back
+    return np.concatenate(preds).astype(np.float32)
 
 
 def recursive_rollout_k_step_stride_1(
@@ -351,7 +439,14 @@ def recursive_rollout_k_step_stride_1(
 
     This uses the K-step model as a one-step generator.
     """
-    raise NotImplementedError
+    window = np.asarray(init_window, dtype=np.float32).reshape(-1).copy()
+    preds = np.empty(horizon, dtype=np.float32)
+    for i in range(horizon):
+        block = np.asarray(model.predict(window.reshape(1, -1, 1), verbose=0)).reshape(-1)
+        next_value = block[0]  # use only t+1, discard the rest of the block
+        preds[i] = next_value
+        window = np.append(window[1:], next_value)
+    return preds
 
 
 # ----------------------------
